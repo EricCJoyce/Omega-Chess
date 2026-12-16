@@ -1,11 +1,12 @@
 /*
 
-sudo docker run --rm -v $(pwd):/src -u $(id -u):$(id -g) --mount type=bind,source=$(pwd),target=/home/src c-wasm em++ -I ./ -Os -s STANDALONE_WASM -s INITIAL_MEMORY=16777216 -s STACK_SIZE=1048576 -s EXPORTED_FUNCTIONS="['_getMaxPly','_getInputBuffer','_getParametersBuffer','_getQueryGameStateBuffer','_getQueryMoveBuffer','_getAnswerGameStateBuffer','_getAnswerMovesBuffer','_getOutputBuffer','_getZobristHashBuffer','_getTranspositionTableBuffer','_getNegamaxSearchBuffer','_getNegamaxMovesBuffer','_getKillerMovesBuffer','_getHistoryTableBuffer','_getRepetitionHistoryBuffer','_getRepetitionPathBuffer','_getAnswerRepetitionStateBuffer','_getStatisticsBuffer','_setSearchId','_getSearchId','_getStatus','_setControlFlag','_unsetControlFlag','_getControlByte','_setTargetDepth','_getTargetDepth','_getDepthAchieved','_resetNodesSearched','_getNodesSearched','_finalDepthAchieved','_finalScore','_getNodeStackSize','_getMovesArenaSize','_initSearch','_incTranspoTableGeneration','_getTTProbes','_getTTHits','_getTTCutoffs','_getTTDepthQualified','_negamax']" -Wl,--no-entry "negamax.cpp" -o "negamax.wasm"
+sudo docker run --rm -v $(pwd):/src -u $(id -u):$(id -g) --mount type=bind,source=$(pwd),target=/home/src c-wasm em++ -I ./ -Os -s STANDALONE_WASM -s INITIAL_MEMORY=16777216 -s STACK_SIZE=1048576 -s EXPORTED_FUNCTIONS="['_getMaxPly','_getInputBuffer','_getParametersBuffer','_getQueryGameStateBuffer','_getQueryMoveBuffer','_getAnswerGameStateBuffer','_getAnswerMovesBuffer','_getOutputBuffer','_getZobristHashBuffer','_getTranspositionTableBuffer','_getNegamaxSearchBuffer','_getNegamaxMovesBuffer','_getKillerMovesBuffer','_getHistoryTableBuffer','_getRepetitionHistoryBuffer','_getRepetitionPathBuffer','_getAnswerRepetitionStateBuffer','_getStatisticsBuffer','_setSearchId','_getSearchId','_getStatus','_setControlFlag','_unsetControlFlag','_getControlByte','_setTargetDepth','_getTargetDepth','_getDepthAchieved','_resetNodesSearched','_getNodesSearched','_finalDepthAchieved','_finalScore','_getNodeStackSize','_getMovesArenaSize','_initSearch','_incTranspoTableGeneration','_ageHistoryTable','_getTTProbes','_getTTHits','_getTTCutoffs','_getTTDepthQualified','_negamax']" -Wl,--no-entry "negamax.cpp" -o "negamax.wasm"
 
 */
 
 #include <algorithm>                                                /* For std::max() and std::min(). */
 #include <limits>                                                   /* For std::numeric_limits. */
+#include <cmath>                                                    /* For std::isfinite(), std::abs(). */
 
 #include "transposition.h"                                          /* Include the Transposition Table library. */
 #include "zobrist.h"                                                /* Include the Zobrist hasher, which is an array of unsigned long longs (64-bit ints). */
@@ -15,25 +16,30 @@ sudo docker run --rm -v $(pwd):/src -u $(id -u):$(id -g) --mount type=bind,sourc
 #define _MAX_MOVES                             512                  /* A (generous) upper bound on how many moves may be made by a team in a single turn. */
 #define _NONE                                  144                  /* Required as a "blank" value, independent of GameState.java. */
 #define _NO_PROMO                                0                  /* Required as a "blank" value, independent of GameState.java. */
+static_assert(MOVE_CTR_0 + 150 < ZHASH_TABLE_SIZE, "Zobrist table must include all 151 move-counter keys.");
 
 #define _WHITE_TO_MOVE                           0                  /* Copied from GameState.java. */
 #define _BLACK_TO_MOVE                           1                  /* Copied from GameState.java. */
 
 #define _MAX_PLY                                 6                  /* Deepest possible depth. */
-#define _QUIESCENCE_MAX_PLY                      4                  /* Maximum extension for quiescence search. */
+#define _QUIESCENCE_MAX_PLY                      4                  /* Maximum tactical extension; one extra ply is allowed for a check evasion. */
+#define _QUIESCENCE_HARD_LIMIT       (_QUIESCENCE_MAX_PLY + 1)
 
 #define _PARAMETER_ARRAY_SIZE                   12                  /* Number of bytes needed to store search parameters. */
 
 #define _NEGAMAX_NODE_STACK_CAPACITY            32                  /* Maximum simultaneously live DFS nodes. This size should be a power of 2
-                                                                       that comfortably upper-bounds (_MAX_PLY + _QUIESCENCE_MAX_PLY + 1). */
+                                                                       that comfortably upper-bounds (_MAX_PLY + _QUIESCENCE_HARD_LIMIT + 1). */
 #define _NEGAMAX_MOVE_ARENA_CAPACITY          8192                  /* Maximum move records owned by simultaneously live nodes.
                                                                        Should be a power of 2 that safely exceeds
-                                                                         (_MAX_PLY + _QUIESCENCE_MAX_PLY + 1) * _MAX_MOVES. */
-static_assert(_NEGAMAX_NODE_STACK_CAPACITY >= (_MAX_PLY + _QUIESCENCE_MAX_PLY + 1), "Negamax node stack is too small for configured search depth.");
-static_assert(_NEGAMAX_MOVE_ARENA_CAPACITY >= (_MAX_PLY + _QUIESCENCE_MAX_PLY + 1) * _MAX_MOVES, "Negamax move arena is too small for worst-case live move lists.");
+                                                                         (_MAX_PLY + _QUIESCENCE_HARD_LIMIT + 1) * _MAX_MOVES. */
+static_assert(_NEGAMAX_NODE_STACK_CAPACITY >= (_MAX_PLY + _QUIESCENCE_HARD_LIMIT + 1), "Negamax node stack is too small for configured search depth.");
+static_assert(_NEGAMAX_MOVE_ARENA_CAPACITY >= (_MAX_PLY + _QUIESCENCE_HARD_LIMIT + 1) * _MAX_MOVES, "Negamax move arena is too small for worst-case live move lists.");
 
 #define _NEGAMAX_NODE_BYTE_SIZE                161                  /* Number of bytes needed to store a negamax node. */
 #define _NEGAMAX_MOVE_BYTE_SIZE                  4                  /* Number of bytes needed to store a negamax move. */
+static_assert(_NEGAMAX_NODE_BYTE_SIZE == _GAMESTATE_BYTE_SIZE + 4 + 2 * _MOVE_BYTE_SIZE + 12 + 2 + 16 + 8 + _MOVE_BYTE_SIZE + 1 + 2,
+              "Serialized node layout must remain compatible with JavaScript.");
+static_assert(_NEGAMAX_MOVE_BYTE_SIZE == _MOVE_BYTE_SIZE + 1, "Incorrect serialized move width.");
 
 #define _KILLER_MOVE_PER_PLY                     2                  /* Typical for other chess engines. */
 #define _KILLER_MOVE_MAX_DEPTH                  64                  /* Simply something "comfortably large". */
@@ -73,14 +79,11 @@ static_assert(_NEGAMAX_MOVE_ARENA_CAPACITY >= (_MAX_PLY + _QUIESCENCE_MAX_PLY + 
 #define NN_FLAG_NULL_TRIED                    0x01                  /* Indicates that we already tried a null move here. */
 #define NN_FLAG_NULL_IN_PROGRESS              0x02                  /* Indicates that there is currently a null-move child. */
 #define NN_FLAG_IS_NULL_CHILD                 0x04                  /* Indicates that this node itself was reached via null move. */
-#define NN_FLAG_IS_PV                         0x08                  /* Indicates a PV node. */
+#define NN_FLAG_IS_PV                         0x08                  /* First-child path of a potential principal variation. */
 #define NN_FLAG_AT_ROOT                       0x10                  /* Indicates a root node. */
 #define NN_FLAG_IN_CHECK                      0x20                  /* Indicates that the side to move is in check here (cached). */
 #define NN_FLAG_REPETITION_DISABLED           0x40                  /* Indicates that repetition should NOT be checked for this node.
                                                                        (For instance, if this node DESCENDS from a null-move.) */
-#define NN_FLAG_PATH_DEPENDENT_RESULT         0x80                  /* Indicates that this node's value was reached through a repetition path,
-                                                                       so its result must NOT be stored in the transposition table. */
-                                                                    /* Convenience macros. */
 #define NN_SET_FLAG(node, f)                 ((node)->flags |=  (f))
 #define NN_CLEAR_FLAG(node, f)               ((node)->flags &= ~(f))
 #define NN_HAS_FLAG(node, f)          (((node)->flags &   (f)) != 0)
@@ -88,7 +91,6 @@ static_assert(_NEGAMAX_MOVE_ARENA_CAPACITY >= (_MAX_PLY + _QUIESCENCE_MAX_PLY + 
 #define NULL_MOVE_BASE_REDUCTION                 2                  /*  */
 #define NULL_MOVE_EXTRA_REDUCTION                1                  /*  */
 
-#define MOVE_SORTING_TRANSPO_BEST_MOVE_BONUS 10000                  /* Huge bonus to the move already listed as the best one to make. */
 #define MOVE_SORTING_KILLER_MOVE_1_BONUS       800                  /* Sizable bonus for being a (fresh) killer move. */
 #define MOVE_SORTING_KILLER_MOVE_2_BONUS       700                  /* Slightly diminished bonus for being a (less fresh) killer move. */
 
@@ -102,14 +104,16 @@ static_assert(_NEGAMAX_MOVE_ARENA_CAPACITY >= (_MAX_PLY + _QUIESCENCE_MAX_PLY + 
 #define STATS_TT_DEPTH_QUALIFIED_OFFSET          8                  /* Offset of the TT qualified count. */
 #define STATS_TT_CUTOFFS_OFFSET                 12                  /* Offset of the TT cutoffs count. */
 
-#define _REPETITION_HASH_BYTE_SIZE              16                  /*  */
 #define _REPETITION_HISTORY_CAPACITY           150                  /* GameState.moveCtr == 2 * 75 forces a draw. */
 #define _REPETITION_PATH_CAPACITY      _NEGAMAX_NODE_STACK_CAPACITY /*  */
 #define _REPETITION_PATH_PREFIX_CAPACITY         1                  /*  */
 #define _REPETITION_PATH_HEADER_SIZE             1                  /*  */
 #define _REPETITION_STATE_BYTE_SIZE            106                  /* (A simplified form of the game state encoding.) */
-#define HISTORY_DRAW                             1                  /* Copied from "GameState.java" without having to include "GameState.java".
-                                                                       The number of occurrences of the given game state DOES CAUSE draw by repetition. */
+#define HISTORY_DRAW                             1                  /* Game-logic verdict: the occurrence count causes a repetition draw. */
+#define ENCODE_OFFSET_MOVE_CTR                 106                  /* Half-move counter; reset by a pawn move or capture. */
+
+#define SEARCH_HASH_SALT        0xa0761d6478bd642fULL               /* Distinguish ordinary searches qualified by repetition history. */
+#define QUIESCENCE_HASH_SALT    0x84f531ebf09c71d3ULL               /* Distinguish quiescence searches (also history-dependent). */
 
 /**************************************************************************************************
  Typedefs  */
@@ -133,13 +137,14 @@ typedef struct NegamaxNodeType                                      //  TOTAL: 1
     float beta;                                                     //  (4 bytes) Upper bound.
     float value;                                                    //  (4 bytes) Value computed over this node's children and/or eventually returned.
 
-    unsigned long long zhash;                                       //  (8 bytes) Zobrist hash of the given gamestate byte array.
-    unsigned int hIndex;                                            //  (4 bytes) Zobrist hash modulo table length, adjusted as necessary using linear probing.
+    unsigned long long zhash;                                       //  (8 bytes) History-qualified TT key.
+    unsigned char ttHint[_MOVE_BYTE_SIZE];                          //  (3 bytes) TT move for ordering only.
+                                                                    //  (1 reserved byte, formerly the rest of hIndex.)
 
     unsigned char phase;                                            //  (1 byte) In {_PHASE_ENTER_NODE, _PHASE_GEN_AND_ORDER, _PHASE_NEXT_MOVE,
                                                                     //               _PHASE_AFTER_CHILD, _PHASE_FINISH_NODE}.
     unsigned char flags;                                            //  (1 byte) Covers [NN_FLAG_NULL_TRIED, NN_FLAG_NULL_IN_PROGRESS, NN_FLAG_IS_NULL_CHILD,
-                                                                    //                   NN_FLAG_IS_PV, NN_FLAG_AT_ROOT, NN_FLAG_IN_CHECK].
+                                                                    //                   NN_FLAG_IS_PV, NN_FLAG_AT_ROOT, NN_FLAG_IN_CHECK, NN_FLAG_REPETITION_DISABLED].
   } NegamaxNode;
 
 typedef struct NegamaxMoveType                                      //  TOTAL: 4 = _NEGAMAX_MOVE_BYTE_SIZE bytes.
@@ -259,6 +264,7 @@ extern "C"
 
     void initSearch(void);
     void incTranspoTableGeneration(void);
+    void ageHistoryTable(void);
     unsigned int getTTProbes(void);
     unsigned int getTTHits(void);
     unsigned int getTTCutoffs(void);
@@ -294,7 +300,6 @@ unsigned int historyLookup(unsigned char, unsigned char*);
 void historyUpdate(unsigned char, unsigned char, unsigned char*);
 
 void incrementNodeCtr(void);
-unsigned int generationAge(unsigned char, unsigned char);
 unsigned int statsGet(unsigned int);
 void statsSet(unsigned int, unsigned int);
 void statsIncrement(unsigned int);
@@ -305,6 +310,9 @@ unsigned int repetitionPathNodeOffset(unsigned int);
 void saveRepetitionState(unsigned int);
 unsigned int repetitionOccurrenceCount(unsigned int);
 unsigned int repetitionHistoryLength(void);
+static unsigned long long mixHistoryKey(unsigned long long);
+static unsigned long long repetitionKey(const unsigned char*);
+static bool prepareHistoryContext(void);
 
 /**************************************************************************************************
  Globals  */
@@ -343,9 +351,9 @@ unsigned char answerGameStateBuffer[_GAMESTATE_BYTE_SIZE];          //  Output f
                                                                     //  4,096 bytes.
                                                                     //  Global array containing: {serialized (answer-move, rough score, quiet-flag)}:
                                                                     //  Output from evaluationEngine to negamaxEngine.
-unsigned char answerMovesBuffer[_MAX_MOVES * (_MOVE_BYTE_SIZE + 5)];//  The actual number of moves is the unsigned char returned by this function.
+unsigned char answerMovesBuffer[_MAX_MOVES * (_MOVE_BYTE_SIZE + 5)];//  The actual number of moves is returned by getMoves().
 
-                                                                    //  14,288 bytes.
+                                                                    //  ZHASH_TABLE_SIZE * 8 bytes (includes move-counter keys).
 unsigned char zobristHashBuffer[ZHASH_TABLE_SIZE * 8];              //  Global array containing the serialized Zobrist-hasher values (unsigned long longs).
                                                                     //  "Keys" are simply unisnged int values #defined above.
 
@@ -410,17 +418,22 @@ unsigned char answerRepetitionStateBuffer[_REPETITION_STATE_BYTE_SIZE];
                                                                     //  TT probe count:      4 bytes
                                                                     //  TT hits count:       4 bytes
                                                                     //  TT qualified count:  4 bytes
+static unsigned long long rootHistoryContext;
+static unsigned long long historyContextStack[_NEGAMAX_NODE_STACK_CAPACITY];
+
 unsigned char statsBuffer[_STATS_BUFFER_SIZE];                      //  TT cutoffs count:    4 bytes
 
                                                                     //  ===================================================================
-                                                                    //  SUBTOTAL:  9,555,201 bytes.
-
-                                                                    //  Give the stack 1,048,576 bytes.
-
-                                                                    //  TOTAL:     10,603,777 bytes.
-                                                                    //  Round to:  10,616,832 = 162 pages (cover units of 65,536).
+                                                                    //  The buffer sizes above fit within the 16 MiB allocation,
+                                                                    //  including the 1 MiB native stack and the small history-key stack.
 
                                                                     //  Compile:   16,777,216 = 256 pages (cover units of 65,536).
+
+/* Pagan's hybrid neural/heuristic evaluation is bounded, including terminal scores. */
+static bool validScore(float score)
+  {
+    return std::isfinite(score) && std::abs(score) <= 1.0f;
+  }
 
 /**************************************************************************************************
  Maximum ply.  */
@@ -694,7 +707,16 @@ void initSearch(void)
                                                                     //  Set status to RUNNING.
     inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_RUNNING;
 
+    inputParametersBuffer[PARAM_BUFFER_DEPTHACHIEVED_OFFSET] = 0;
     resetTTStats();                                                 //  Reset transposition-table statistics.
+    if(getGeneration() == 0)
+      incGeneration();
+
+    if(!prepareHistoryContext())
+      {
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
+      }
 
     for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)                       //  Copy root gamestate byte array from global "inputGameStateBuffer"
       root.gs[i] = inputGameStateBuffer[i];                         //  to negamax root node.
@@ -729,11 +751,13 @@ void initSearch(void)
     root.value = -std::numeric_limits<float>::infinity();           //  Initialize root's value.
 
     root.zhash = 0L;                                                //  Initialize root's zhash.
-    root.hIndex = 0;                                                //  Initialize root's hIndex.
+    root.ttHint[0] = _NONE;
+    root.ttHint[1] = _NONE;
+    root.ttHint[2] = _NO_PROMO;
 
     root.phase = _PHASE_ENTER_NODE;                                 //  Indicate that no work has been done on this node yet:
                                                                     //  the first thing to try is a transposition table lookup.
-    root.flags = NN_FLAG_AT_ROOT;                                   //  Set root flag.
+    root.flags = NN_FLAG_AT_ROOT | NN_FLAG_IS_PV;                   //  Set root flag.
 
     saveNegamaxSearchBufferLength(1);                               //  Write number of NegamaxNodes in "negamaxSearchBuffer".
     saveNegamaxMoveBufferLength(0);                                 //  Blank out the move buffer.
@@ -761,6 +785,9 @@ bool negamax(void)
     unsigned char buffer4[4];
     unsigned int i, j;
 
+    if(getStatus() != STATUS_RUNNING)                               //  Completed/stopped searches are immutable until initSearch().
+      return true;
+
     //////////////////////////////////////////////////////////////////  Is search halting?
     if(controlFlags & CTRL_HARD_ABORT)                              //  Bail out immediately.
       {
@@ -785,7 +812,8 @@ bool negamax(void)
 
     //////////////////////////////////////////////////////////////////  Proceed.
     stackLength = restoreNegamaxSearchBufferLength();
-    if(stackLength == 0)                                            //  Stack guard.
+                                                                    //  Guard both serialized stacks.
+    if(stackLength == 0 || stackLength > _NEGAMAX_NODE_STACK_CAPACITY || restoreNegamaxMoveBufferLength() > _NEGAMAX_MOVE_ARENA_CAPACITY)
       {
         inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
         return true;
@@ -799,8 +827,7 @@ bool negamax(void)
         //////////////////////////////////////////////////////////////  First operations with a node.
         case _PHASE_ENTER_NODE:                                     //  - Compute the hash for this node.
                                                                     //  - Test whether the given game state is terminal.
-                                                                    //  - Probe the transposition table: can we find a value or adjust bounds?
-                                                                    //  - Attempt null-move pruning.
+                                                                    //  - Probe the transposition table for a cutoff or ordering hint.
           enterNode_step(gsIndex, &node);
           break;
 
@@ -834,11 +861,16 @@ bool negamax(void)
 
         //////////////////////////////////////////////////////////////  Write to outputBuffer and signal search completion.
         case _PHASE_COMPLETE:
+          if(gsIndex != 0 || !validScore(node.value))
+            {
+              inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+              break;
+            }
           i = 0;
           for(j = 0; j < _GAMESTATE_BYTE_SIZE; j++)                 //  Copy game state to output buffer.
             outputBuffer[i++] = node.gs[j];
                                                                     //  When the root completes, the depth achieved equals the depth requested.
-          inputParametersBuffer[PARAM_BUFFER_DEPTHACHIEVED_OFFSET] = inputParametersBuffer[PARAM_BUFFER_TARGETDEPTH_OFFSET];
+          inputParametersBuffer[PARAM_BUFFER_DEPTHACHIEVED_OFFSET] = (unsigned char)node.depth;
                                                                     //  Copy depth to output buffer.
           outputBuffer[i++] = inputParametersBuffer[PARAM_BUFFER_DEPTHACHIEVED_OFFSET];
 
@@ -870,78 +902,85 @@ bool negamax(void)
             status == STATUS_ERROR          );
   }
 
+/* Both indices must be in range and distinct. The generator validates the entire triplet. */
+static bool validMoveEncoding(const unsigned char* move)
+  {
+    return (move[0] < _NONE && move[1] < _NONE && move[0] != move[1]);
+  }
+
 /* HEARTBEAT NEGAMAX: _PHASE_ENTER_NODE
-   Adjudicate node-entry conditions, probe the transposition table, and test for null-move pruning. */
+   Check terminal conditions and repetition before using any TT result. */
 void enterNode_step(unsigned int gsIndex, NegamaxNode* node)
   {
-    unsigned char gamestateByteArray[_GAMESTATE_BYTE_SIZE];         //  Store locally for comparison.
     unsigned int negamaxSearchBufferLength;
-    unsigned int occurrences;                                       //  Count occurrences of game states.
-    unsigned char repetitionVerdict;                                //  Returned by historyVerdict().
-    unsigned char material;
+    unsigned int occurrences;
     signed char R, newDepth;
     NegamaxNode child;
-    float standPat;                                                 //  Score at a given moment in search.
+    float standPat;
     unsigned int i, j;
-    bool b_isTerminal, b_isSideToMoveInCheck;
 
-    for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)                       //  Copy unique byte-signature for the current game state to a local buffer.
-      gamestateByteArray[i] = node->gs[i];
-
-    //////////////////////////////////////////////////////////////////  Compute the canonical, repetition-path byte array for this node.
-    for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)                       //  Copy "node"s "gs" to "queryGameStateBuffer"
-      queryGameStateBuffer[i] = gamestateByteArray[i];              //  for isTerminal() and evaluate().
-    copyQuery2EvalGSInput();                                        //  Copy "queryGameStateBuffer" to Evaluation Module's "inputBuffer".
-
-    repetitionState();                                              //  (Ask the Evaluation Module) Compute the canonical representation for this node.
-    copyEvalRepetitionOutput2AnswerRepetitionBuffer();              //  Copy bytes from Evaluation Engine's repetition-encoding output buffer
-                                                                    //               to Negamax's repetition-encoding answer buffer.
-    saveRepetitionState(gsIndex);                                   //  Save the canonical repetition-detection encoding under gsIndex.
-
-    //////////////////////////////////////////////////////////////////  Compute the hash for this node.
-    node->zhash = hash(gamestateByteArray);                         //  Zobrist-hash the game state byte array.
-    node->hIndex = hashIndex(node->zhash);                          //  Index modulo size of transposition table.
-
-    //////////////////////////////////////////////////////////////////  Terminal test.
-                                                                    //  "node"s "gs" is already in the "queryGameStateBuffer".
-                                                                    //  And "queryGameStateBuffer" is already in Evaluation Module's "inputBuffer"
-    b_isTerminal = isTerminal();                                    //  (Ask the Evaluation Module) Is the given game state terminal?
-    if(b_isTerminal)                                                //  - Terminal-state check.
+    incrementNodeCtr();                                             //  Count every entered node, including TT hits.
+    if(repetitionPathPrefixLength() > _REPETITION_PATH_PREFIX_CAPACITY ||
+       repetitionHistoryLength() > _REPETITION_HISTORY_CAPACITY)
       {
-        node->value = evaluate();                                   //  This imported function handles testing the AI's side.
-        node->phase = _PHASE_FINISH_NODE;                           //  Mark for the finishing phase.
-        incrementNodeCtr();                                         //  Increase node-evaluation counter by 1.
-        saveNode(node, gsIndex);                                    //  Save the updated node.
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
         return;
       }
 
-    //////////////////////////////////////////////////////////////////  Path-dependent repetition adjudication.
-    if(!NN_HAS_FLAG(node, NN_FLAG_REPETITION_DISABLED))
+    memcpy(queryGameStateBuffer, node->gs, _GAMESTATE_BYTE_SIZE);
+    copyQuery2EvalGSInput();
+
+    //////////////////////////////////////////////////////////////////  Terminal test.
+    if(isTerminal())
       {
-        occurrences = repetitionOccurrenceCount(gsIndex);           //  Count repetitions.
-        repetitionVerdict = historyVerdict(occurrences);            //  Ask the Evaluation Module (without passing a game-state byte-array):
-                                                                    //  "Is this occurrence count sufficient to force a draw?"
-        if(repetitionVerdict == HISTORY_DRAW)                       //  (Defined above.)
+        node->value = evaluate();                                   //  Exact side-to-move terminal score.
+        if(!validScore(node->value))
           {
-            node->value = 0.0f;                                     //  In CHESS, DRAWS EQUAL ZERO.
-            node->phase = _PHASE_FINISH_NODE;
-            NN_SET_FLAG(node, NN_FLAG_PATH_DEPENDENT_RESULT);       //  Flag this repetition-draw evaluation as path-dependent.
-            incrementNodeCtr();                                     //  This counts as a node evaluation.
-            saveNode(node, gsIndex);                                //  Save the node.
-            return;                                                 //  Done here.
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
           }
+                                                                    //  Terminal values are cheap to identify and evaluated before any TT probe.
+        node->phase = (gsIndex == 0) ? _PHASE_COMPLETE : _PHASE_AFTER_CHILD;
+        saveNode(node, gsIndex);
+        return;
       }
 
-    //////////////////////////////////////////////////////////////////  Transposition-table probe.
-    transpoProbe(gsIndex, node);                                    //  Check the transpo table.
-    if(node->phase == _PHASE_FINISH_NODE)                           //  Cut-off produced: we're done here.
-      return;
+    //////////////////////////////////////////////////////////////////  Real positions only: repetition and context-qualified TT.
+    if(!NN_HAS_FLAG(node, NN_FLAG_REPETITION_DISABLED))
+      {
+        repetitionState();
+        copyEvalRepetitionOutput2AnswerRepetitionBuffer();
+        saveRepetitionState(gsIndex);
+
+        occurrences = repetitionOccurrenceCount(gsIndex);
+        if(getStatus() != STATUS_RUNNING)
+          return;
+        if(historyVerdict((unsigned char)occurrences) == HISTORY_DRAW)
+          {
+            node->value = 0.0f;
+            node->phase = (gsIndex == 0) ? _PHASE_COMPLETE : _PHASE_AFTER_CHILD;
+            saveNode(node, gsIndex);
+            return;                                                 //  Recompute draws instead of caching them.
+          }
+                                                                    //  Sum canonical keys, rather than XOR: identical prior occurrences
+                                                                    //  must not cancel. A reset half-move clock means prior positions
+                                                                    //  cannot recur after this pawn move or capture.
+        const unsigned long long prior = node->gs[ENCODE_OFFSET_MOVE_CTR] == 0 ? 0 :
+                                         ((gsIndex == 0) ? rootHistoryContext : historyContextStack[gsIndex - 1]);
+        historyContextStack[gsIndex] = prior + repetitionKey(answerRepetitionStateBuffer);
+                                                                    //  Quiescence is itself a search and depends on repetition history.
+        node->zhash = hash(node->gs);
+        node->zhash ^= mixHistoryKey(prior ^ (node->depth > 0 ? SEARCH_HASH_SALT : QUIESCENCE_HASH_SALT));
+
+        transpoProbe(gsIndex, node);
+        if(getStatus() != STATUS_RUNNING || node->phase != _PHASE_ENTER_NODE)
+          return;
+      }
+                                                                    //  Artificial null-move subtrees neither adjudicate repetition
+                                                                    //  nor read/write TT scores for real positions.
 
     //////////////////////////////////////////////////////////////////  Check whether the side to move is in check.
-                                                                    //  "node"s "gs" is already in the "queryGameStateBuffer".
-                                                                    //  And "queryGameStateBuffer" is already in Evaluation Module's "inputBuffer"
-    b_isSideToMoveInCheck = isSideToMoveInCheck();                  //  (Ask the Evaluation Module) Is the side to move in the given game state in check?
-    if(b_isSideToMoveInCheck)
+    if(isSideToMoveInCheck())
       NN_SET_FLAG(node, NN_FLAG_IN_CHECK);
     else
       NN_CLEAR_FLAG(node, NN_FLAG_IN_CHECK);
@@ -949,60 +988,65 @@ void enterNode_step(unsigned int gsIndex, NegamaxNode* node)
     //////////////////////////////////////////////////////////////////  Leaf-node test.
     if(node->depth <= 0)
       {
-        if(node->depth <= -(signed char)_QUIESCENCE_MAX_PLY)        //  Prevent runaway quiescence search extensions.
+                                                                    //  At the nominal cap, allow one last layer of mandatory evasions.
+                                                                    //  The absolute cap still bounds perpetual chains of checks.
+        if(node->depth <= -(signed char)_QUIESCENCE_HARD_LIMIT ||
+           (node->depth <= -(signed char)_QUIESCENCE_MAX_PLY && !NN_HAS_FLAG(node, NN_FLAG_IN_CHECK)))
           {
-                                                                    //  "node"s "gs" is already in the "queryGameStateBuffer".
-                                                                    //  And "queryGameStateBuffer" is already in Evaluation Module's "inputBuffer"
-            node->value = evaluate();
+            node->value = evaluate();                               //  Bounded horizon evaluation, not an option to pass.
+            if(!validScore(node->value))
+              {
+                inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+                return;
+              }
             node->phase = _PHASE_FINISH_NODE;
-            incrementNodeCtr();
             saveNode(node, gsIndex);
             return;
           }
 
         if(!NN_HAS_FLAG(node, NN_FLAG_IN_CHECK))
           {
-                                                                    //  "node"s "gs" is already in the "queryGameStateBuffer".
-                                                                    //  And "queryGameStateBuffer" is already in Evaluation Module's "inputBuffer"
-            standPat = evaluate();                                  //  Evaluation as if this were the end of search.
-            incrementNodeCtr();                                     //  That evaluation counts.
-
-            if(standPat >= node->beta)                              //  Stand-pat cutoff.
+            standPat = evaluate();                                  //  Standing pat is permitted only outside check.
+            if(!validScore(standPat))
               {
-                node->value = node->beta;                           //  Standard quiescence search returns beta on cutoff.
-                node->phase = _PHASE_FINISH_NODE;
+                inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+                return;
+              }
+            node->value = standPat;
+
+            if(standPat >= node->beta)
+              {
+                node->phase = _PHASE_FINISH_NODE;                   //  Fail-soft lower bound.
                 saveNode(node, gsIndex);
                 return;
               }
-            if(standPat > node->alpha)                              //  Improve alpha using stand-pat.
-              node->alpha = standPat;
-            node->value = standPat;                                 //  Baseline best score is stand-pat (since "do nothing" is allowed when not in check).
+            node->alpha = std::max(node->alpha, standPat);
           }
-        else                                                        //  In check: standing pat is NOT allowed.
-          {
-            node->value = -std::numeric_limits<float>::infinity();
-            node->bestMove[0] = _NONE;
-            node->bestMove[1] = _NONE;
-            node->bestMove[2] = _NO_PROMO;
-          }
+        else
+          node->value = -std::numeric_limits<float>::infinity();    //  In check, search every legal evasion.
 
-        node->phase = _PHASE_GEN_AND_ORDER;                         //  Now search noisy replies (captures/promos), or evasions if in check.
+        node->phase = _PHASE_GEN_AND_ORDER;
         saveNode(node, gsIndex);
         return;
       }
 
-    //////////////////////////////////////////////////////////////////  Count up non-pawn material.
-                                                                    //  "node"s "gs" is already in the "queryGameStateBuffer".
-                                                                    //  And "queryGameStateBuffer" is already in Evaluation Module's "inputBuffer"
-    material = nonPawnMaterial();
-
     //////////////////////////////////////////////////////////////////  Attempt null-move pruning.
-                                                                    //  Conditions are correct to try null-move pruning.
-    if( !NN_HAS_FLAG(node, NN_FLAG_NULL_TRIED) && !NN_HAS_FLAG(node, NN_FLAG_IS_NULL_CHILD) &&
-        !NN_HAS_FLAG(node, NN_FLAG_AT_ROOT)    && !NN_HAS_FLAG(node, NN_FLAG_IS_PV)         &&
-        !NN_HAS_FLAG(node, NN_FLAG_IN_CHECK)   && node->depth >= 3 && material > 3           )
+                                                                    //  Keep the existing material/depth safeguards, but do not try null
+                                                                    //  inside an artificial subtree, on the PV, in check, or near a
+                                                                    //  move-count draw. Saturated score windows are also excluded.
+    if(!NN_HAS_FLAG(node, NN_FLAG_NULL_TRIED) && !NN_HAS_FLAG(node, NN_FLAG_REPETITION_DISABLED) &&
+       !NN_HAS_FLAG(node, NN_FLAG_AT_ROOT) && !NN_HAS_FLAG(node, NN_FLAG_IS_PV) &&
+       !NN_HAS_FLAG(node, NN_FLAG_IN_CHECK) && node->depth >= 3 &&
+       std::isfinite(node->beta) && std::abs(node->beta) < 1.0f &&
+       (unsigned int)node->gs[ENCODE_OFFSET_MOVE_CTR] + node->depth + _QUIESCENCE_HARD_LIMIT + 1 < 100 &&
+       nonPawnMaterial() > 6)                                      //  Omega material scale: a lone non-queen piece is insufficient.
       {
-                                                                    //  - Null-move pruning.
+        negamaxSearchBufferLength = restoreNegamaxSearchBufferLength();
+        if(negamaxSearchBufferLength >= _NEGAMAX_NODE_STACK_CAPACITY)
+          {
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
         NN_SET_FLAG(node, NN_FLAG_NULL_TRIED);                      //  Indicate that we did try the null move for this node.
         NN_SET_FLAG(node, NN_FLAG_NULL_IN_PROGRESS);                //  Indicate that this node's null-child is (WILL BE) on the stack.
         R = NULL_MOVE_BASE_REDUCTION;
@@ -1040,7 +1084,9 @@ void enterNode_step(unsigned int gsIndex, NegamaxNode* node)
         child.alpha = -node->beta;
         child.beta = -node->alpha;                                  //  Set child's beta to negative parent's alpha.
         child.zhash = 0L;
-        child.hIndex = 0;
+        child.ttHint[0] = _NONE;
+        child.ttHint[1] = _NONE;
+        child.ttHint[2] = _NO_PROMO;
         child.phase = _PHASE_ENTER_NODE;                            //  Set child's phase.
         child.flags = 0;
         NN_SET_FLAG(&child, NN_FLAG_IS_NULL_CHILD);                 //  Set the flag that says this is a null-move child.
@@ -1048,7 +1094,6 @@ void enterNode_step(unsigned int gsIndex, NegamaxNode* node)
         child.value = -std::numeric_limits<float>::infinity();
 
         node->phase = _PHASE_AFTER_CHILD;
-        node->moveNextPtr++;
 
         saveNode(&child, negamaxSearchBufferLength);                //  Write serialized node to head of "negamaxSearchBuffer".
         negamaxSearchBufferLength++;                                //  Increment "negamaxSearchBufferLength".
@@ -1064,124 +1109,80 @@ void enterNode_step(unsigned int gsIndex, NegamaxNode* node)
     return;
   }
 
-/* Attempt to look up the given game state in the transposition table.
-   This step will either find the transposition or it won't. */
+/* A TT bound may cut off search, but must not change the original window.
+   A cached root result must provide an exact value and a verified legal move. */
 void transpoProbe(unsigned int gsIndex, NegamaxNode* node)
   {
     TranspoRecord ttRecord;
-    bool foundTTLookup;
-    bool foundStaleSlot;
-    unsigned int original_hIndex;                                   //  For the unlikely case in which we fill the table and search all the way around.
-    unsigned int stale_hIndex;
-    unsigned char generation;
-    unsigned int oldness;
-    unsigned int i;
+    unsigned int recordIndex, numMoves, i;
+    bool exact, cutoff, legal;
 
-    node->originalAlpha = node->alpha;                              //  Save alpha as given.
-    original_hIndex = node->hIndex;                                 //  Save the modulo-index to where this entry WANTS to go.
+    node->originalAlpha = node->alpha;
+    statsIncrement(STATS_TT_PROBES_OFFSET);
 
-    foundStaleSlot = false;
-    stale_hIndex = 0;
-    generation = getGeneration();
+    if(!probeTranspoRecord(hashIndex(node->zhash), node->zhash, &ttRecord, &recordIndex))
+      return;
 
-    statsIncrement(STATS_TT_PROBES_OFFSET);                         //  Increase the number of TT lookup attempts.
-
-    //  LINEAR PROBING:
-    //  We first want to see whether the given game state has already been searched.
-    //  So, starting at "hIndex", probe extant TT records until the game-state byte-arrays match.
-    //  If you encounter a free space, stop and give up: we have not found a pre-searched state.
-    foundTTLookup = false;
-    while(!foundTTLookup)
+    statsIncrement(STATS_TT_HITS_OFFSET);
+    if(!validScore(ttRecord.score))
       {
-        if(!fetchRecord(node->hIndex, &ttRecord))                   //  Blank slot: the requested position is not in the table.
-          {                                                         //  Prefer an earlier stale slot if we encountered one.
-            if(foundStaleSlot)
-              node->hIndex = stale_hIndex;
-
-            break;
-          }
-
-        if(ttRecord.lock == node->zhash)                            //  Occupied slot: first ask whether this is our position.
-          {
-            foundTTLookup = true;
-            break;
-          }
-                                                                    //  Different position.
-                                                                    //  If sufficiently old, remember this as a possible replacement slot--but KEEP PROBING.
-        oldness = (generation >= ttRecord.age) ? generation - ttRecord.age : 255 - ttRecord.age + generation;
-
-        if(!foundStaleSlot && oldness >= _TRANSPO_AGE_THRESHOLD)
-          {
-            stale_hIndex = node->hIndex;
-            foundStaleSlot = true;
-          }
-
-        if(node->hIndex == (_TRANSPO_TABLE_SIZE - 1))               //  Advance the linear probe.
-          node->hIndex = 0;
-        else
-          node->hIndex++;
-
-        if(node->hIndex == original_hIndex)                         //  Entire table traversed.
-          {
-            if(foundStaleSlot)
-              node->hIndex = stale_hIndex;
-            else
-              node->hIndex = original_hIndex;
-
-            break;
-          }
+        invalidateTranspoRecord(recordIndex);
+        return;
       }
-                                                                    //  Attempt to look up the given game state (under Zobrist hash) in the transposition table.
-    if(foundTTLookup)                                               //  HIT! Found this same game state.
+    if(validMoveEncoding(ttRecord.bestMove))
+      memcpy(node->ttHint, ttRecord.bestMove, _MOVE_BYTE_SIZE);
+
+    if(ttRecord.depth < node->depth)
+      return;
+    statsIncrement(STATS_TT_DEPTH_QUALIFIED_OFFSET);
+
+    exact = (ttRecord.type == NODE_TYPE_PV);
+    cutoff = exact || (ttRecord.type == NODE_TYPE_CUT && ttRecord.score >= node->beta)
+                   || (ttRecord.type == NODE_TYPE_ALL && ttRecord.score <= node->alpha);
+    if(!cutoff)
+      return;
+
+    if(gsIndex == 0)
       {
-        statsIncrement(STATS_TT_HITS_OFFSET);                       //  Increment hit counter.
-
-        ttRecord.age = getGeneration();                             //  This record was useful: keep it current.
-                                                                    //  Save this updated (rejuvenated) record back to the byte array.
-        serializeTranspoRecord(&ttRecord, transpositionTableBuffer + 1 + node->hIndex * _TRANSPO_RECORD_BYTE_SIZE);
-                                                                    //  Even if it turns out that this is not a cut-off, the best move stored here
-                                                                    //  may still be a hint.
-        if(ttRecord.bestMove[0] < _NONE && ttRecord.bestMove[1] < _NONE)
+        if(!exact)                                                  //  Root must return an exact result and a legal move.
+          return;
+        if(!validMoveEncoding(node->ttHint))
           {
-            for(i = 0; i < _MOVE_BYTE_SIZE; i++)                    //  Copy from TT record to Node's best move.
-              node->bestMove[i] = ttRecord.bestMove[i];
-            saveNode(node, gsIndex);
+            invalidateTranspoRecord(recordIndex);
+            return;
           }
-
-        if(ttRecord.depth >= node->depth)                           //  The record has been ratified from a greater depth.
+        copyQuery2EvalGSInput();                                    //  Re-establish this root in the planning module.
+        numMoves = getMoves();
+        if(numMoves == 0 || numMoves > _MAX_MOVES)
           {
-            statsIncrement(STATS_TT_DEPTH_QUALIFIED_OFFSET);        //  Increment depth-qualified count.
-
-            if(ttRecord.type == NODE_TYPE_PV)                       //  Exact.
-              {
-                statsIncrement(STATS_TT_CUTOFFS_OFFSET);            //  Increment cutoff count.
-
-                node->value = ttRecord.score;                       //  This node's return value furnished by the transpo lookup.
-                node->phase = _PHASE_FINISH_NODE;                   //  Set node's phase to Parent-Update.
-                saveNode(node, gsIndex);                            //  Save the updated node.
-                return;
-              }
-            else if(ttRecord.type == NODE_TYPE_CUT)                 //  Lower Bound.
-              node->alpha = std::max(node->alpha, ttRecord.score);
-            else if(ttRecord.type == NODE_TYPE_ALL)                 //  Upper Bound.
-              node->beta = std::min(node->beta, ttRecord.score);
-
-            if(node->alpha >= node->beta)
-              {
-                statsIncrement(STATS_TT_CUTOFFS_OFFSET);            //  Increment cutoff count.
-
-                if(ttRecord.type == NODE_TYPE_CUT)                  //  Lower bound caused fail-high.
-                  node->value = node->beta;
-                else                                                //  Upper bound caused fail-low.
-                  node->value = node->alpha;
-
-                node->phase = _PHASE_FINISH_NODE;                   //  Set node's phase to Parent-Update.
-                saveNode(node, gsIndex);                            //  Save the updated node.
-                return;
-              }
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
+        copyEvalOutput2AnswerMovesBuffer(numMoves);
+        legal = false;
+        for(i = 0; i < numMoves; i++)
+          if(memcmp(answerMovesBuffer + i * (_MOVE_BYTE_SIZE + 5), node->ttHint, _MOVE_BYTE_SIZE) == 0)
+            {
+              legal = true;                                         //  Source, destination AND promotion must match.
+              break;
+            }
+        if(!legal)
+          {
+            node->ttHint[0] = _NONE;
+            node->ttHint[1] = _NONE;
+            node->ttHint[2] = _NO_PROMO;
+            invalidateTranspoRecord(recordIndex);
+            return;
           }
       }
 
+    statsIncrement(STATS_TT_CUTOFFS_OFFSET);
+    node->value = ttRecord.score;
+    if(exact)
+      memcpy(node->bestMove, node->ttHint, _MOVE_BYTE_SIZE);
+                                                                    //  No generated moves to release; no new TT entry to store.
+    node->phase = (gsIndex == 0) ? _PHASE_COMPLETE : _PHASE_AFTER_CHILD;
+    saveNode(node, gsIndex);
     return;
   }
 
@@ -1196,7 +1197,7 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
     signed int scores[_MAX_MOVES];                                  //  Scores furnished by both Evaluation Module (SEE, promotion, check)
                                                                     //  and by Negamax Module (TT best move, killer move, history heuristic).
     NegamaxMove move;
-    signed int score;
+    long long score;
 
     unsigned char killerFlag;
 
@@ -1207,7 +1208,6 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
     unsigned int outCount;
     bool isQ;
     bool inCheck;
-    unsigned char ttHint[_MOVE_BYTE_SIZE];
 
     unsigned int i, j, answerBufferCtr;
 
@@ -1215,9 +1215,6 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
 
     isQ = (node->depth <= 0);                                       //  Is the given node a quiescence-search extension?
     inCheck = NN_HAS_FLAG(node, NN_FLAG_IN_CHECK);                  //  Is the given node in check?
-
-    for(j = 0; j < _MOVE_BYTE_SIZE; j++)                            //
-      ttHint[j] = node->bestMove[j];
 
     for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)                       //  Copy "node"s "gs" to "queryGameStateBuffer" for getSortedMoves().
       queryGameStateBuffer[i] = node->gs[i];
@@ -1237,11 +1234,17 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
         node->bestMove[2] = _NO_PROMO;
       }
 
-    copyEvalOutput2AnswerMovesBuffer( numMoves );                   //  Copy from Evaluation Module's output buffer to Negamax Module's "answerMovesBuffer".
+    if(toMove > _BLACK_TO_MOVE || numMoves == 0 || numMoves > _MAX_MOVES || negamaxMoveBufferLength > _NEGAMAX_MOVE_ARENA_CAPACITY)
+      {
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
+      }
 
-    answerBufferCtr = 0;                                            //  Convert each run of (_GAMESTATE_BYTE_SIZE + _MOVE_BYTE_SIZE) bytes in "answerMovesBuffer"
+    copyEvalOutput2AnswerMovesBuffer(numMoves);                     //  Copy from Evaluation Module's output buffer to Negamax Module's "answerMovesBuffer".
+
+    answerBufferCtr = 0;                                            //  Convert each run of (_MOVE_BYTE_SIZE + 5) bytes in "answerMovesBuffer"
     outCount = 0;
-    for(i = 0; i < numMoves; i++)                                   //  to a NegamaxNode and append them to "negamaxSearchBuffer".
+    for(i = 0; i < numMoves; i++)                                   //  to a scored NegamaxMove for the moves arena.
       {
         for(j = 0; j < _MOVE_BYTE_SIZE; j++)                        //  Retrieve the bytes that define the move.
           move.moveByteArray[j] = answerMovesBuffer[answerBufferCtr++];
@@ -1253,19 +1256,21 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
 
         move.quietMove = answerMovesBuffer[answerBufferCtr++];      //  0: quiet; 1: capture or promotion.
 
+        if(!validMoveEncoding(move.moveByteArray) || move.quietMove > MOVEFLAG_NOISY)
+          {
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
+
+        if(move.moveByteArray[2] != _NO_PROMO)                      //  Every promotion is tactical, even without a capture.
+          move.quietMove = MOVEFLAG_NOISY;
+
         if(isQ && !inCheck)                                         //  Quiescence filtering:
           {                                                         //  - if in check: keep ALL legal moves (evasions)
                                                                     //  - else: keep only noisy moves (captures/promotions)
             if(move.quietMove == MOVEFLAG_QUIET)                    //  Quiet ==> Skip in quiescence search.
               continue;
           }
-                                                                    //  TT best-move bump (use ttHint because node->bestMove may have been cleared).
-        if(ttHint[0] != _NONE && ttHint[1] != _NONE &&
-           move.moveByteArray[0] == ttHint[0] &&
-           move.moveByteArray[1] == ttHint[1] &&
-           move.moveByteArray[2] == ttHint[2])
-          score += MOVE_SORTING_TRANSPO_BEST_MOVE_BONUS;
-
         if(!isQ && move.quietMove == MOVEFLAG_QUIET)                //  Killer/history (not applied to quiescence search.)
           {
             killerFlag = killerLookup(node->ply, move.moveByteArray);
@@ -1277,7 +1282,7 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
           }
 
         movesBuffer[outCount] = move;                               //  Keep it.
-        scores[outCount] = score;
+        scores[outCount] = (signed int)std::max((long long)std::numeric_limits<signed int>::min(), std::min((long long)std::numeric_limits<signed int>::max(), score));
         outCount++;
       }
 
@@ -1285,17 +1290,34 @@ void expansion_step(unsigned int gsIndex, NegamaxNode* node)
     node->moveCount = outCount;                                     //  Overwrite moveCount with the filtered count.
     node->moveNextPtr = 0;
 
-    if(node->moveCount == 0)                                        //  If there is nothing to search:
-      {                                                             //  - In quiescence search when not in check:
-                                                                    //    node->value already holds stand-pat from enterNode_step()
-                                                                    //  - In check: if truly mated, isTerminal() should have caught it;
-                                                                    //    otherwise finish with whatever baseline you set.
-        node->phase = _PHASE_FINISH_NODE;
+    if(node->moveCount == 0)
+      {
+        if(!isQ || inCheck)                                         //  A nonterminal position requiring a move must have an evasion or legal move.
+          {
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
+        node->phase = _PHASE_FINISH_NODE;                           //  Quiet quiescence node: retain stand-pat.
         saveNode(node, gsIndex);
         return;
       }
 
-    quicksort(true, scores, movesBuffer, 0, node->moveCount - 1);   //  Sort DESCENDING according to (shallow) evaluation.
+    quicksort(true, scores, movesBuffer, 0, node->moveCount - 1);
+    for(i = 0; i < node->moveCount; i++)
+      if(memcmp(movesBuffer[i].moveByteArray, node->ttHint, _MOVE_BYTE_SIZE) == 0)
+        {
+          move = movesBuffer[i];                                    //  Move the complete TT hint to the front, regardless of tactical score.
+          for(j = i; j > 0; j--)
+            movesBuffer[j] = movesBuffer[j - 1];
+          movesBuffer[0] = move;
+          break;
+        }
+
+    if(node->moveCount > _NEGAMAX_MOVE_ARENA_CAPACITY - negamaxMoveBufferLength)
+      {
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
+      }
 
     for(i = 0; i < node->moveCount; i++)                            //  Write the sorted move-data to the global buffer.
       {
@@ -1330,6 +1352,14 @@ void nextMove_step(unsigned int gsIndex, NegamaxNode* node)
         return;                                                     //  End heartbeat.
       }
 
+    if(node->depth <= -(signed char)_QUIESCENCE_HARD_LIMIT ||
+       negamaxSearchBufferLength >= _NEGAMAX_NODE_STACK_CAPACITY ||
+       node->moveOffset > restoreNegamaxMoveBufferLength() ||
+       node->moveCount > restoreNegamaxMoveBufferLength() - node->moveOffset)
+      {
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
+      }
     globalMoveIndex = node->moveOffset + node->moveNextPtr;         //  Index into "negamaxMovesBuffer".
     restoreMove(globalMoveIndex, &move);                            //  Recover the NegamaxMove struct from the global byte-array.
 
@@ -1374,10 +1404,14 @@ void nextMove_step(unsigned int gsIndex, NegamaxNode* node)
     child.value = -std::numeric_limits<float>::infinity();
 
     child.zhash = 0L;
-    child.hIndex = 0;
+    child.ttHint[0] = _NONE;
+    child.ttHint[1] = _NONE;
+    child.ttHint[2] = _NO_PROMO;
 
     child.phase = _PHASE_ENTER_NODE;                                //  Receive at this phase.
     child.flags = 0;
+    if(NN_HAS_FLAG(node, NN_FLAG_IS_PV) && node->moveNextPtr == 1)
+      NN_SET_FLAG(&child, NN_FLAG_IS_PV);                           //  First-child path of the potential PV.
     if(NN_HAS_FLAG(node, NN_FLAG_REPETITION_DISABLED))              //  Repetition remains disabled throughout a subtree descended from an artificial null move.
       NN_SET_FLAG(&child, NN_FLAG_REPETITION_DISABLED);
 
@@ -1396,87 +1430,77 @@ void afterChild_step(unsigned int gsIndex, NegamaxNode* node)
     NegamaxMove move;
     unsigned int moveIndex;
     unsigned int negamaxSearchBufferLength;
-    unsigned char toMove;
     float score;
     unsigned int i;
 
-    bool bestUnset;
-    bool valueUnset;
-    bool preferPathIndependentTie;                                  //  Prefer an equal score that does not depend on search history.
-    float negInf = -std::numeric_limits<float>::infinity();         //  Ensure that a "best move" is stored, even if all positions are losing.
-
-    parentIndex = node->parent;                                     //  Retrieve the index of the parent of the given node.
-    restoreNode(parentIndex, &parent);                              //  Restore the parent of the given node.
-
-    bestUnset = (parent.bestMove[0] == _NONE && parent.bestMove[1] == _NONE);
-    valueUnset = (parent.value == negInf);
-
-    if(parentIndex == gsIndex)                                      //  Make sure this isn't the root node.
+    parentIndex = node->parent;                                     //  Parent must be the preceding node on the DFS stack.
+    if(gsIndex == 0 || parentIndex != gsIndex - 1 || !validScore(node->value))
       {
-                                                                    //  Indicate error if it is.
         inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
         return;
       }
+    restoreNode(parentIndex, &parent);
+    negamaxSearchBufferLength = restoreNegamaxSearchBufferLength();
 
-    score = -node->value;                                           //  Negamax principle.
-    preferPathIndependentTie = ( score == parent.value                               &&
-                                 NN_HAS_FLAG(&parent, NN_FLAG_PATH_DEPENDENT_RESULT) &&
-                                !NN_HAS_FLAG(node, NN_FLAG_PATH_DEPENDENT_RESULT)    );
+    score = -node->value;
 
-    //////////////////////////////////////////////////////////////////  Null-Move Child.
+    //////////////////////////////////////////////////////////////////  Null-move child: it owns no real move-list entry in its parent.
     if(NN_HAS_FLAG(node, NN_FLAG_IS_NULL_CHILD))
       {
-        NN_CLEAR_FLAG(&parent, NN_FLAG_NULL_IN_PROGRESS);           //  Clear out the bookkeeping: null child is done.
-                                                                    //  Since we incremented moveNextPtr when this null-child was spawned, undo that now.
-        parent.moveNextPtr = 0;                                     //  Null-move is NOT a real move from the move list!
-        if(score >= parent.beta)                                    //  Null-move pruning decision: fail-high => cutoff.
+        if(!NN_HAS_FLAG(&parent, NN_FLAG_NULL_IN_PROGRESS))
           {
-            parent.value = score;
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
+        NN_CLEAR_FLAG(&parent, NN_FLAG_NULL_IN_PROGRESS);
+        if(score >= parent.beta && std::abs(score) < 1.0f)
+          {
+            parent.value = score;                                   //  Speculative lower bound, never a legal best move.
             parent.alpha = std::max(parent.alpha, score);
             parent.phase = _PHASE_FINISH_NODE;
           }
-        else                                                        //  No cutoff: proceed to generate/order the real moves.
-          parent.phase = _PHASE_GEN_AND_ORDER;
+        else
+          parent.phase = _PHASE_GEN_AND_ORDER;                      //  Search the real moves after a failed null probe.
 
         saveNode(&parent, parentIndex);
-                                                                    //  Pop this null-child.
-        negamaxSearchBufferLength = restoreNegamaxSearchBufferLength();
         saveNegamaxSearchBufferLength(negamaxSearchBufferLength - 1);
         return;
       }
 
-    //////////////////////////////////////////////////////////////////  Normal Child.
-    for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)                       //  Copy "parent"s "gs" to "queryGameStateBuffer" for sideToMove().
-      queryGameStateBuffer[i] = parent.gs[i];
-    copyQuery2EvalGSInput();                                        //  Copy Negamax Module's "queryGameStateBuffer" to Evaluation Module's "inputBuffer".
-    toMove = sideToMove();                                          //  (Ask the Evaluation Module) Which side is to move?
+    if(parent.moveNextPtr == 0 || parent.moveNextPtr > parent.moveCount ||
+       parent.moveOffset > restoreNegamaxMoveBufferLength() ||
+       parent.moveCount > restoreNegamaxMoveBufferLength() - parent.moveOffset)
+      {
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
+      }
 
-    moveIndex = parent.moveOffset + parent.moveNextPtr - 1;         //  Retrieve the index of the move the parent made to reach this node.
-    restoreMove(moveIndex, &move);                                  //  Restore the move.
+    moveIndex = parent.moveOffset + parent.moveNextPtr - 1;
+    restoreMove(moveIndex, &move);
 
-                                                                    //  Even if all positions are losing, store a "best move"
-                                                                    //  so that we avoid returning the uninitialized (_NONE, _NONE, _NO_PROMO).
-    if(score > parent.value || (bestUnset && valueUnset) || preferPathIndependentTie)
+    if(score > parent.value)
       {
         parent.value = score;
         for(i = 0; i < _MOVE_BYTE_SIZE; i++)
           parent.bestMove[i] = node->parentMove[i];
-                                                                    //  The parent's result inherits the history-dependence of the child
-                                                                    //  that currently supplies its best value.
-        if(NN_HAS_FLAG(node, NN_FLAG_PATH_DEPENDENT_RESULT))
-          NN_SET_FLAG(&parent, NN_FLAG_PATH_DEPENDENT_RESULT);
-        else
-          NN_CLEAR_FLAG(&parent, NN_FLAG_PATH_DEPENDENT_RESULT);
       }
 
     if(score > parent.alpha)                                        //  Update parent's alpha.
       parent.alpha = score;
     if(parent.alpha >= parent.beta)                                 //  Cutoff.
       {
-        if(parent.depth > 0 && move.quietMove == MOVEFLAG_QUIET)    //  The move is "quiet": it is not a capture, not a promotion.
+        if(parent.depth > 0 && move.quietMove == MOVEFLAG_QUIET)
           {
-            killerAdd(parent.ply, move.moveByteArray);              //  This is a KILLER MOVE!
-                                                                    //  Update the HISTORY HEURISTIC.
+            killerAdd(parent.ply, move.moveByteArray);
+                                                                    //  Only consult the evaluator for the moving side on a cutoff.
+            memcpy(queryGameStateBuffer, parent.gs, _GAMESTATE_BYTE_SIZE);
+            copyQuery2EvalGSInput();
+            const unsigned char toMove = sideToMove();
+            if(toMove > _BLACK_TO_MOVE)
+              {
+                inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+                return;
+              }
             historyUpdate(toMove, (unsigned char)parent.depth, move.moveByteArray);
           }
 
@@ -1492,7 +1516,6 @@ void afterChild_step(unsigned int gsIndex, NegamaxNode* node)
 
     saveNode(&parent, parentIndex);                                 //  Save the parent.
 
-    negamaxSearchBufferLength = restoreNegamaxSearchBufferLength(); //  Recover the length of the node stack.
     saveNegamaxSearchBufferLength(negamaxSearchBufferLength - 1);   //  Shorten the length of the node stack; effectively "popping" this node.
 
     return;
@@ -1503,90 +1526,40 @@ void afterChild_step(unsigned int gsIndex, NegamaxNode* node)
 void finishNode_step(unsigned int gsIndex, NegamaxNode* node)
   {
     TranspoRecord ttEntry;
-    unsigned char currGen;
-    unsigned char oldness;
 
-    bool samePosition;
-    bool replace;
-
-    float v, a0, b;
-    unsigned char ttType;
-    unsigned int i;
-
-    if(!NN_HAS_FLAG(node, NN_FLAG_PATH_DEPENDENT_RESULT))
+    if(!validScore(node->value))
       {
-        v = node->value;
-        a0 = node->originalAlpha;
-        b = node->beta;
-
-        if(v <= a0)
-          ttType = NODE_TYPE_ALL;                                   //  Upper bound (fail-low).
-        else if(v >= b)
-          ttType = NODE_TYPE_CUT;                                   //  Lower bound (fail-high).
-        else
-          ttType = NODE_TYPE_PV;                                    //  Exact.
-
-        currGen = getGeneration();                                  //  Get the current transposition-table generation.
-                                                                    //  Recover whatever's at this address.
-        deserializeTranspoRecord(transpositionTableBuffer + 1 + node->hIndex * _TRANSPO_RECORD_BYTE_SIZE, &ttEntry);
-        oldness = generationAge(currGen, ttEntry.age);
-        samePosition = (ttEntry.age != 0 && ttEntry.lock == node->zhash);
-        replace = false;
-                                                                    //  Either:
-                                                                    //    This slot was free. Write.
-                                                                    //  Or:
-                                                                    //    This slot was occupied but too old to be useful anymore. Overwrite.
-                                                                    //  Or:
-                                                                    //    This slot was occupied but our information now comes from a deeper depth. Overwrite.
-        if(ttEntry.age == 0)                                        //  Free slot.
-          replace = true;
-        else if(samePosition)                                       //  Same position: preserve the stronger information.
-          {
-            if(node->depth > ttEntry.depth)
-              replace = true;                                       //  New search is deeper.
-
-            else if(node->depth == ttEntry.depth)
-              {
-                if(ttType == NODE_TYPE_PV)                          //  Exact information is always worth keeping at equal depth.
-                  replace = true;
-                else if(ttEntry.type == NODE_TYPE_PV)
-                  replace = false;
-                else if(ttType == NODE_TYPE_CUT && ttEntry.type == NODE_TYPE_CUT)
-                  replace = (node->value > ttEntry.score);          //  Higher lower-bound is stronger.
-                else if(ttType == NODE_TYPE_ALL && ttEntry.type == NODE_TYPE_ALL)
-                  replace = (node->value < ttEntry.score);          //  Lower upper-bound is stronger.
-                else
-                  replace = true;                                   //  Different bound kinds.
-              }
-          }
-                                                                    //  Different position: transpoProbe() normally sends us here
-        else                                                        //  only because this is its chosen replacement slot.
-          {
-            if(oldness >= _TRANSPO_AGE_THRESHOLD)
-              replace = true;
-            else if(ttEntry.depth <= node->depth)
-              replace = true;                                       //  Full-table/no-stale fallback: prefer the new record if at least as deep.
-          }
-
-        if(replace)
-          {
-            ttEntry.lock = node->zhash;                             //  Lock = Zobrist key.
-
-            for(i = 0; i < _MOVE_BYTE_SIZE; i++)                    //  Copy the best move found for this state.
-              ttEntry.bestMove[i] = node->bestMove[i];
-
-            ttEntry.depth = node->depth;                            //  Save depth.
-            ttEntry.score = node->value;                            //  Save value.
-            ttEntry.type = ttType;                                  //  Save the type.
-            ttEntry.age = currGen;                                  //  Set the age.
-                                                                    //  Conditionally write back to buffer:
-                                                                    //  if we didn't actually change anything, why bother writing?
-            serializeTranspoRecord(&ttEntry, transpositionTableBuffer + 1 + node->hIndex * _TRANSPO_RECORD_BYTE_SIZE);
-          }
+        inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+        return;
       }
 
     if(node->moveCount > 0)                                         //  Only if this node generated moves at all (rather than early exiting).
-      saveNegamaxMoveBufferLength(node->moveOffset);                //  Roll back the moves arena.
+      {
+        const unsigned int len = restoreNegamaxMoveBufferLength();
+        if(node->moveOffset > len || node->moveCount != len - node->moveOffset)
+          {
+            inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
+            return;
+          }
+        saveNegamaxMoveBufferLength(node->moveOffset);              //  Roll back the moves arena.
+      }
+
+    if(!NN_HAS_FLAG(node, NN_FLAG_REPETITION_DISABLED))
+      {
+        ttEntry.lock = node->zhash;
+        memcpy(ttEntry.bestMove, node->bestMove, _MOVE_BYTE_SIZE);
+        ttEntry.depth = node->depth;
+        ttEntry.score = node->value;
+        ttEntry.age = getGeneration();
+
+        if(node->value <= node->originalAlpha)
+          ttEntry.type = NODE_TYPE_ALL;
+        else if(node->value >= node->beta)
+          ttEntry.type = NODE_TYPE_CUT;
+        else
+          ttEntry.type = NODE_TYPE_PV;
+        storeTranspoRecord(hashIndex(node->zhash), &ttEntry);
+      }
 
     if(node->parent == gsIndex)                                     //  Only the ROOT NODE has itself as its own parent.
       node->phase = _PHASE_COMPLETE;                                //  Prepare to write final output and report completion.
@@ -1803,10 +1776,9 @@ void restoreNode(unsigned int index, NegamaxNode* node)
     memcpy(&ull8, buffer8, 8);                                      //  Force the 8-byte buffer into an unsigned long long.
     node->zhash = ull8;                                             //  NODE.ZHASH
 
-    for(j = 0; j < 4; j++)                                          //  Copy 4 bytes from the local buffer.
-      buffer4[j] = buffer[i++];
-    memcpy(&ui4, buffer4, 4);                                       //  Force the 4-byte buffer into an unsigned int.
-    node->hIndex = ui4;                                             //  NODE.HINDEX
+    for(j = 0; j < _MOVE_BYTE_SIZE; j++)
+      node->ttHint[j] = buffer[i++];                                //  NODE.TTHINT (including promotion).
+    i++;                                                            //  Reserved byte preserves node width.
 
     node->phase = buffer[i++];                                      //  NODE.PHASE
     node->flags = buffer[i++];                                      //  NODE.FLAGS
@@ -1884,10 +1856,9 @@ void saveNode(NegamaxNode* node, unsigned int index)
     for(j = 0; j < 8; j++)                                          //  Append 8-byte buffer to buffer.
       buffer[i++] = buffer8[j];                                     //  NODE.ZHASH
 
-    ui4 = node->hIndex;                                             //  Copy the node's hIndex to the buffer.
-    memcpy(buffer4, (unsigned char*)(&ui4), 4);                     //  Force unsigned int into 4-byte unsigned char buffer.
-    for(j = 0; j < 4; j++)                                          //  Append 4-byte buffer to buffer.
-      buffer[i++] = buffer4[j];                                     //  NODE.HINDEX
+    for(j = 0; j < _MOVE_BYTE_SIZE; j++)
+      buffer[i++] = node->ttHint[j];                                //  NODE.TTHINT
+    buffer[i++] = 0;                                                //  Reserved byte preserves node width.
 
     buffer[i++] = node->phase;                                      //  NODE.PHASE
     buffer[i++] = node->flags;                                      //  NODE.FLAGS
@@ -2134,7 +2105,7 @@ unsigned long long hash(unsigned char* hashInputBuffer)
       h ^= zobristKey( PREV_TRIPLE_COL_A + hashInputBuffer[105] - 11 );
 
     //////////////////////////////////////////////////////////////////  Hash the move counter.
-    moveCtr = hashInputBuffer[106];
+    moveCtr = hashInputBuffer[ENCODE_OFFSET_MOVE_CTR];
     if(moveCtr > 150)
       moveCtr = 150;
     h ^= zobristKey(MOVE_CTR_0 + moveCtr);
@@ -2153,6 +2124,8 @@ unsigned char killerLookup(unsigned char ply, unsigned char* moveByteArray)
   {
     unsigned int offset;
 
+    if(ply >= _KILLER_MOVE_MAX_DEPTH || !validMoveEncoding(moveByteArray) || moveByteArray[2] != _NO_PROMO)
+      return KILLER_NOT_FOUND;
     offset = ply * _KILLER_MOVE_PER_PLY * 2;
     if(killerMovesTableBuffer[offset] == moveByteArray[0] && killerMovesTableBuffer[offset + 1] == moveByteArray[1])
       return KILLER_FOUND_FIRST;
@@ -2170,6 +2143,8 @@ void killerAdd(unsigned char ply, unsigned char* moveByteArray)
   {
     unsigned int offset = ply * _KILLER_MOVE_PER_PLY * 2;
     unsigned char tmpFrom, tmpTo;
+    if(ply >= _KILLER_MOVE_MAX_DEPTH || !validMoveEncoding(moveByteArray) || moveByteArray[2] != _NO_PROMO)
+      return;
                                                                     //  If the given move is already equal to the first preferred killer,
                                                                     //  then do nothing.
     if(killerMovesTableBuffer[offset] == moveByteArray[0] && killerMovesTableBuffer[offset + 1] == moveByteArray[1])
@@ -2206,26 +2181,32 @@ void killerAdd(unsigned char ply, unsigned char* moveByteArray)
 /* Look up the history-heuristic score for the given side to move, the given move (sans promotion). */
 unsigned int historyLookup(unsigned char sideToMove, unsigned char* moveByteArray)
   {
-    unsigned int offset = sideToMove * _NONE * _NONE;
-
-    offset += moveByteArray[0] * _NONE + moveByteArray[1];
-
+    if(sideToMove > _BLACK_TO_MOVE || !validMoveEncoding(moveByteArray) || moveByteArray[2] != _NO_PROMO)
+      return 0;
+    unsigned int offset = sideToMove * _NONE * _NONE + moveByteArray[0] * _NONE + moveByteArray[1];
     return (unsigned int)historyTableBuffer[offset];
   }
 
-/* Increment the history-heuristic score for the given side to move, the given move (sans promotion). */
+/* Increment the history-heuristic score for the given side to move, the given move (from/to). */
 void historyUpdate(unsigned char sideToMove, unsigned char ply, unsigned char* moveByteArray)
   {
     unsigned int inc = ply * ply;
     unsigned int value;
-    unsigned int offset = sideToMove * _NONE * _NONE;
-
-    offset += moveByteArray[0] * _NONE + moveByteArray[1];
+    if(sideToMove > _BLACK_TO_MOVE || !validMoveEncoding(moveByteArray) || moveByteArray[2] != _NO_PROMO)
+      return;
+    unsigned int offset = sideToMove * _NONE * _NONE + moveByteArray[0] * _NONE + moveByteArray[1];
     value = historyTableBuffer[offset] + inc;
 
     historyTableBuffer[offset] = (value > 255) ? 255 : (unsigned char)value;
 
     return;
+  }
+
+/* Discount old ordering statistics at each new pondering schedule. */
+void ageHistoryTable(void)
+  {
+    for(unsigned int i = 0; i < sizeof(historyTableBuffer); i++)
+      historyTableBuffer[i] >>= 1;
   }
 
 /**************************************************************************************************
@@ -2262,17 +2243,6 @@ void incTranspoTableGeneration(void)
   {
     incGeneration();
     return;
-  }
-
-unsigned int generationAge(unsigned char current, unsigned char stored)
-  {
-    if(stored == 0)
-      return 255;                                                   //  0 signified an unused record.
-
-    if(current >= stored)
-      return current - stored;
-
-    return (255u - stored) + current;
   }
 
 unsigned int statsGet(unsigned int offset)
@@ -2324,6 +2294,44 @@ unsigned int getTTCutoffs(void)
 /**************************************************************************************************
  Repetition History Functions.  */
 
+/* Avalanche an unsigned 64-bit value (arithmetic wraps intentionally). */
+static unsigned long long mixHistoryKey(unsigned long long value)
+  {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+  }
+
+/* Hash canonical repetition bytes; independent of the Zobrist key layout.
+   These keys qualify cached search scores, never adjudicate a draw. */
+static unsigned long long repetitionKey(const unsigned char* position)
+  {
+    unsigned long long h = 14695981039346656037ULL;
+    for(unsigned int i = 0; i < _REPETITION_STATE_BYTE_SIZE; i++)
+      {
+        h ^= position[i];
+        h *= 1099511628211ULL;
+      }
+    return mixHistoryKey(h);
+  }
+
+static bool prepareHistoryContext(void)
+  {
+    const unsigned int historyLen = repetitionHistoryLength();
+    const unsigned int prefixLen = repetitionPathPrefixLength();
+    if(historyLen > _REPETITION_HISTORY_CAPACITY || prefixLen > _REPETITION_PATH_PREFIX_CAPACITY)
+      return false;
+
+    rootHistoryContext = 0;
+    for(unsigned int i = 0; i < historyLen; i++)
+      rootHistoryContext += repetitionKey(repetitionHistoryBuffer + 4 + i * _REPETITION_STATE_BYTE_SIZE);
+    for(unsigned int i = 0; i < prefixLen; i++)
+      rootHistoryContext += repetitionKey(repetitionPathBuffer + _REPETITION_PATH_HEADER_SIZE + i * _REPETITION_STATE_BYTE_SIZE);
+    return true;
+  }
+
 unsigned char repetitionPathPrefixLength(void)
   {
     return repetitionPathBuffer[0];
@@ -2350,8 +2358,8 @@ unsigned int repetitionOccurrenceCount(unsigned int gsIndex)
 
     unsigned char* target;
     unsigned char* candidate;
-
-    if(gsIndex >= _NEGAMAX_NODE_STACK_CAPACITY)                     //  This should never happen: signal an error.
+                                                                    //  Guard before computing a pointer.
+    if(gsIndex >= _NEGAMAX_NODE_STACK_CAPACITY || repetitionPathPrefixLength() > _REPETITION_PATH_PREFIX_CAPACITY)
       {
         inputParametersBuffer[PARAM_BUFFER_STATUS_OFFSET] = STATUS_ERROR;
         return 0;
